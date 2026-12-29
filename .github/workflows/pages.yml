@@ -1,0 +1,88 @@
+name: Publish BearLens
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/pages.yml']
+  workflow_dispatch:
+  schedule:
+    - cron: '7,17,27,37,47,57 * * * *'
+
+permissions: {}
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      publish: ${{ steps.check.outputs.publish }}
+    steps:
+      - name: Read the public BearLens source
+        uses: actions/checkout@v6
+        with:
+          repository: BearLens/BearLens
+          ref: main
+          persist-credentials: false
+      - name: Skip scheduled builds when the website is unchanged
+        id: check
+        shell: bash
+        run: |
+          set -euo pipefail
+          tree=$(git rev-parse HEAD:dist)
+          echo "Source: $(git rev-parse HEAD), dist: $tree" >> "$GITHUB_STEP_SUMMARY"
+          if [[ "$GITHUB_EVENT_NAME" == schedule ]]; then
+            live=$(curl -fsS --max-time 20 https://bearlens.github.io/bearlens-version.txt || true)
+            if [[ "$live" == "$tree" ]]; then
+              echo 'publish=false' >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+          echo 'publish=true' >> "$GITHUB_OUTPUT"
+          echo "tree=$tree" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-node@v6
+        if: steps.check.outputs.publish == 'true'
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Check site and localize poster links for the organization URL
+        if: steps.check.outputs.publish == 'true'
+        env:
+          DIST_TREE: ${{ steps.check.outputs.tree }}
+        run: |
+          set -euo pipefail
+          test -s dist/index.html
+          test -z "$(find dist -type l -print -quit)"
+          node scripts/checks.cjs
+          sed -i 's|https://bearlens\.github\.io/BearLens/|https://bearlens.github.io/|g' dist/config.js
+          node --input-type=module <<'JS'
+          import assert from 'node:assert/strict'
+          import { quizLink, makeQR } from './dist/services/qr.js'
+          for (const lang of ['en', 'zh-Hans', 'zh-Hant', 'ja', 'ko']) {
+            const url = quizLink(lang)
+            assert.equal(url, 'https://bearlens.github.io/?q=' + lang)
+            assert(makeQR(url))
+          }
+          JS
+          printf '%s\n' "$DIST_TREE" > dist/bearlens-version.txt
+      - uses: actions/upload-pages-artifact@v4
+        if: steps.check.outputs.publish == 'true'
+        with:
+          path: dist
+  deploy:
+    needs: build
+    if: needs.build.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4
